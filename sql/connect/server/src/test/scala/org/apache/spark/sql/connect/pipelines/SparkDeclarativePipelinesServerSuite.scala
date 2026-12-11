@@ -80,7 +80,7 @@ class SparkDeclarativePipelinesServerSuite
   }
 
   gridTest(
-    "create dataflow graph fails when no default database can be resolved")(
+    "SPARK-62202: create dataflow graph fails when no default database can be resolved")(
     Seq(None, Some(""))) { database =>
     withRawBlockingStub { implicit stub =>
       registerCatalogWithoutDefaultNamespace("testcat")
@@ -96,7 +96,8 @@ class SparkDeclarativePipelinesServerSuite
     }
   }
 
-  gridTest("failed create dataflow graph restores the session's catalog and database")(
+  gridTest(
+    "SPARK-62202: failed create dataflow graph restores the session's catalog and database")(
     // No database: the new error. A database that does not exist: SCHEMA_NOT_FOUND.
     Seq(None, Some("missing_db"))) { database =>
     withRawBlockingStub { implicit stub =>
@@ -115,7 +116,9 @@ class SparkDeclarativePipelinesServerSuite
     }
   }
 
-  test("create dataflow graph falls back to current database when command database is empty") {
+  test(
+    "SPARK-62202: create dataflow graph falls back to current database " +
+      "when command database is empty") {
     withRawBlockingStub { implicit stub =>
       val definition = createDataflowGraphAndGetDefinition(
         proto.PipelineCommand.CreateDataflowGraph.newBuilder().setDefaultDatabase("").build())
@@ -123,7 +126,7 @@ class SparkDeclarativePipelinesServerSuite
     }
   }
 
-  test("create dataflow graph falls back to current database of the command catalog") {
+  test("SPARK-62202: create dataflow graph falls back to current database of the command catalog") {
     withRawBlockingStub { implicit stub =>
       registerCatalogWithoutDefaultNamespace("testcat")
       sendPlan(buildSqlCommandPlan("CREATE NAMESPACE testcat.test_ns"))
