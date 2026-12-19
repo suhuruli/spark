@@ -22,9 +22,11 @@ import scala.jdk.CollectionConverters._
 
 import org.apache.spark.SparkThrowable
 import org.apache.spark.sql.{AnalysisException, Row, SQLContext}
+import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.connector.catalog.{
   CatalogV2Util,
   Identifier,
+  InMemoryTable,
   InMemoryTableCatalog,
   StagedTable,
   StagingInMemoryTableCatalog,
@@ -1964,6 +1966,15 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
     }
   }
 
+  /**
+   * The rows of a table of an in-memory catalog, read through the catalog. In the Hive variant of
+   * this suite a query cannot name the table by its three-part name: the Hive test session looks
+   * up every relation name among its test tables and rejects a three-part name outside the
+   * session catalog.
+   */
+  private def tableRows(catalog: TableCatalog, identifier: Identifier): Seq[InternalRow] =
+    catalog.loadTable(identifier).asInstanceOf[InMemoryTable].rows
+
   test("a materialized view in a staging catalog is replaced instead of truncated and altered") {
     withStagingCatalog { catalog =>
       val identifier = Identifier.of(Array(recordingNamespace), "mv")
@@ -1996,7 +2007,7 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
           new StructType().add("id", IntegerType).add("value", StringType))
       )
       assert(table.properties().get("p.a") == "1")
-      assert(spark.table(tableName).isEmpty)
+      assert(tableRows(catalog, identifier).isEmpty)
     }
   }
 
@@ -2022,7 +2033,7 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
       materializeGraph(stGraph("SELECT 1 AS id, 'a' AS value"), storageRoot = storageRoot)
       assert(catalog.recordedReplaces.isEmpty)
       assert(catalog.recordedAlters.size == 1)
-      assert(spark.table(tableName).count() == 1)
+      assert(tableRows(catalog, identifier).size == 1)
 
       // A full refresh replaces the table, which also applies the column type change.
       materializeGraph(
@@ -2044,7 +2055,7 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
         catalog.loadTable(identifier).columns() sameElements CatalogV2Util.structTypeToV2Columns(
           new StructType().add("id", IntegerType).add("value", IntegerType))
       )
-      assert(spark.table(tableName).isEmpty)
+      assert(tableRows(catalog, identifier).isEmpty)
     }
   }
 }
