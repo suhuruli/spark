@@ -1333,22 +1333,23 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
   private val recordingNamespace = "rec_ns"
 
   /**
-   * Registers [[RecordingInMemoryTableCatalog]] under `recordingCatalogName`, creates
-   * `recordingNamespace`, runs `body`, then tears the registration back down.
+   * Registers `catalogClass` under `catalogName`, creates `recordingNamespace` in it, runs `body`
+   * with the catalog, then tears the registration back down.
    */
-  private def withRecordingCatalog(body: => Unit): Unit = {
-    spark.conf.set(
-      s"spark.sql.catalog.$recordingCatalogName",
-      classOf[RecordingInMemoryTableCatalog].getName
-    )
+  private def withCatalog[T <: TableCatalog](catalogName: String, catalogClass: Class[T])(
+      body: T => Unit): Unit = {
+    spark.conf.set(s"spark.sql.catalog.$catalogName", catalogClass.getName)
     try {
-      spark.sql(s"CREATE NAMESPACE IF NOT EXISTS $recordingCatalogName.$recordingNamespace")
-      body
+      spark.sql(s"CREATE NAMESPACE IF NOT EXISTS $catalogName.$recordingNamespace")
+      body(catalogClass.cast(spark.sessionState.catalogManager.catalog(catalogName)))
     } finally {
       spark.sessionState.catalogManager.reset()
-      spark.sessionState.conf.unsetConf(s"spark.sql.catalog.$recordingCatalogName")
+      spark.sessionState.conf.unsetConf(s"spark.sql.catalog.$catalogName")
     }
   }
+
+  private def withRecordingCatalog(body: => Unit): Unit =
+    withCatalog(recordingCatalogName, classOf[RecordingInMemoryTableCatalog])(_ => body)
 
   /**
    * Materializes a single streaming table under the recording catalog/namespace with the given
@@ -1944,27 +1945,8 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
 
   private val stagingCatalogName = "staging_cat"
 
-  /**
-   * Registers [[RecordingStagingInMemoryTableCatalog]] under `stagingCatalogName`, creates
-   * `recordingNamespace` in it, runs `body` with the catalog, then tears the registration down.
-   */
-  private def withStagingCatalog(body: RecordingStagingInMemoryTableCatalog => Unit): Unit = {
-    spark.conf.set(
-      s"spark.sql.catalog.$stagingCatalogName",
-      classOf[RecordingStagingInMemoryTableCatalog].getName
-    )
-    try {
-      spark.sql(s"CREATE NAMESPACE IF NOT EXISTS $stagingCatalogName.$recordingNamespace")
-      body(
-        spark.sessionState.catalogManager
-          .catalog(stagingCatalogName)
-          .asInstanceOf[RecordingStagingInMemoryTableCatalog]
-      )
-    } finally {
-      spark.sessionState.catalogManager.reset()
-      spark.sessionState.conf.unsetConf(s"spark.sql.catalog.$stagingCatalogName")
-    }
-  }
+  private def withStagingCatalog(body: RecordingStagingInMemoryTableCatalog => Unit): Unit =
+    withCatalog(stagingCatalogName, classOf[RecordingStagingInMemoryTableCatalog])(body)
 
   /**
    * The rows of a table of an in-memory catalog, read through the catalog. In the Hive variant of
@@ -2061,10 +2043,10 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
 }
 
 /**
- * An [[InMemoryTableCatalog]] that records every `alterTable` invocation while still applying it,
+ * Records every `alterTable` invocation of an [[InMemoryTableCatalog]] while still applying it,
  * so tests can assert whether materialization issued an alter or skipped it as a no-op.
  */
-class RecordingInMemoryTableCatalog extends InMemoryTableCatalog {
+trait RecordsAlters extends InMemoryTableCatalog {
   val recordedAlters: mutable.ArrayBuffer[Seq[TableChange]] = mutable.ArrayBuffer.empty
 
   override def alterTable(ident: Identifier, changes: TableChange*): V2Table = {
@@ -2073,18 +2055,14 @@ class RecordingInMemoryTableCatalog extends InMemoryTableCatalog {
   }
 }
 
+class RecordingInMemoryTableCatalog extends InMemoryTableCatalog with RecordsAlters
+
 /**
  * A [[StagingInMemoryTableCatalog]] that records every `alterTable` and `stageReplace`
  * invocation, so tests can assert whether materialization evolved or replaced a table.
  */
-class RecordingStagingInMemoryTableCatalog extends StagingInMemoryTableCatalog {
-  val recordedAlters: mutable.ArrayBuffer[Seq[TableChange]] = mutable.ArrayBuffer.empty
+class RecordingStagingInMemoryTableCatalog extends StagingInMemoryTableCatalog with RecordsAlters {
   val recordedReplaces: mutable.ArrayBuffer[Identifier] = mutable.ArrayBuffer.empty
-
-  override def alterTable(ident: Identifier, changes: TableChange*): V2Table = {
-    recordedAlters += changes.toSeq
-    super.alterTable(ident, changes: _*)
-  }
 
   override def stageReplace(ident: Identifier, tableInfo: TableInfo): StagedTable = {
     recordedReplaces += ident
