@@ -17,11 +17,18 @@
 
 package org.apache.spark.sql.pipelines.graph
 
+import java.io.File
+import java.nio.file.Files
+import java.nio.file.attribute.PosixFilePermissions
+
 import scala.collection.mutable
 import scala.jdk.CollectionConverters._
 
 import org.apache.spark.SparkThrowable
+import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{AnalysisException, Row, SQLContext}
+import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.classic.DataFrame
 import org.apache.spark.sql.connector.catalog.{
   CatalogV2Util,
   Identifier,
@@ -31,12 +38,24 @@ import org.apache.spark.sql.connector.catalog.{
   TableChange
 }
 import org.apache.spark.sql.connector.expressions.{ClusterByTransform, Expressions, FieldReference}
+import org.apache.spark.sql.execution.streaming.Sink
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
+import org.apache.spark.sql.execution.streaming.sinks.FileStreamSink
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.pipelines.common.RunState
 import org.apache.spark.sql.pipelines.graph.DatasetManager.TableMaterializationException
+import org.apache.spark.sql.pipelines.logging.RunProgress
 import org.apache.spark.sql.pipelines.utils.{BaseCoreExecutionTest, TestGraphRegistrationContext}
+import org.apache.spark.sql.sources.{
+  BaseRelation,
+  SchemaRelationProvider,
+  StreamSinkProvider,
+  TableScan
+}
+import org.apache.spark.sql.streaming.OutputMode
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
+import org.apache.spark.util.Utils
 import org.apache.spark.util.Utils.exceptionString
 
 class DefaultMaterializeTablesSuite extends MaterializeTablesSuite with SharedSparkSession
@@ -692,6 +711,219 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
         )
       }
     }
+  }
+
+  /**
+   * Runs the pipeline `graph` to its end, with a full refresh of its tables if asked, and returns
+   * the error of the run if it failed.
+   */
+  private def runPipelineAndGetError(
+      graph: DataflowGraph,
+      fullRefresh: Boolean): Option[Throwable] = {
+    val context = TestPipelineUpdateContext(
+      spark = spark,
+      unresolvedGraph = graph,
+      storageRoot = storageRoot,
+      refreshTables = if (fullRefresh) NoTables else AllTables,
+      fullRefreshTables = if (fullRefresh) AllTables else NoTables
+    )
+    context.pipelineExecution.runPipeline()
+    val events = context.eventBuffer.getEvents
+    val failure = events.find(_.details == RunProgress(RunState.FAILED))
+    assert(failure.isDefined || events.exists(_.details == RunProgress(RunState.COMPLETED)))
+    failure.map(_.error.get)
+  }
+
+  /** Runs the pipeline `graph` to completion, with a full refresh of its tables if asked. */
+  private def runPipeline(graph: DataflowGraph, fullRefresh: Boolean = false): Unit = {
+    assert(runPipelineAndGetError(graph, fullRefresh).isEmpty)
+  }
+
+  /** Creates the source table `incoming` with the rows (1, 'mon') and (2, 'tue'). */
+  private def createIncomingTable(): Unit = {
+    sql("CREATE TABLE incoming (id INT, day STRING) USING parquet")
+    sql("INSERT INTO incoming VALUES (1, 'mon'), (2, 'tue')")
+  }
+
+  /**
+   * A pipeline with the streaming table `by_day`, which is defined by `query` (by default all
+   * rows of `incoming`), partitioned by `day` and stored with `format`. With `plainTable`, it
+   * also has the streaming table `plain`: the same query and format without partition columns.
+   */
+  private def byDayPipeline(
+      format: String,
+      query: => DataFrame = spark.readStream.table("incoming"),
+      plainTable: Boolean = false): DataflowGraph = {
+    new TestGraphRegistrationContext(spark) {
+      registerTable(
+        "by_day",
+        query = Option(dfFlowFunc(query)),
+        partitionCols = Option(Seq("day")),
+        format = Option(format))
+      if (plainTable) {
+        registerTable("plain", query = Option(dfFlowFunc(query)), format = Option(format))
+      }
+    }.toDataflowGraph
+  }
+
+  private def byDay: TableIdentifier = fullyQualifiedIdentifier("by_day")
+
+  /** The directory of the table `by_day`. */
+  private def byDayDirectory: File = {
+    new File(spark.sessionState.catalog.getTableMetadata(byDay).location)
+  }
+
+  /**
+   * Updates the materialized view `by_day`, which is partitioned by `partitionCols` and stored as
+   * parquet, with `rows` as its query, and checks that it then holds exactly these rows.
+   */
+  private def updateByDayMaterializedView(rows: DataFrame, partitionCols: String*): Unit = {
+    runPipeline(new TestGraphRegistrationContext(spark) {
+      registerMaterializedView(
+        "by_day",
+        query = dfFlowFunc(rows),
+        partitionCols = Option(partitionCols),
+        format = Option("parquet"))
+    }.toDataflowGraph)
+    checkAnswer(spark.table(byDay.quotedString), rows)
+  }
+
+  // Built-in file formats that have a DSv2 implementation. The session catalog loads a table of
+  // any of them as a `V1Table`, which `DatasetManager.truncateTable` relies on. Text is left out
+  // because it stores a single string column and the tables of this test have an integer column,
+  // and avro because the format is registered by the avro module, which this module does not
+  // depend on.
+  Seq("parquet", "orc", "json", "csv").foreach { format =>
+    test(s"SPARK-63327: a full refresh of a partitioned streaming table stored as $format " +
+      "leaves only the rows of the new run") {
+      createIncomingTable()
+
+      def checkTables(expectedRows: Row*): Unit = Seq("by_day", "plain").foreach { name =>
+        checkAnswer(spark.table(fullyQualifiedIdentifier(name).quotedString), expectedRows)
+      }
+
+      runPipeline(byDayPipeline(format, plainTable = true))
+      checkTables(Row(1, "mon"), Row(2, "tue"))
+
+      sql("INSERT INTO incoming VALUES (3, 'tue')")
+      runPipeline(byDayPipeline(format, plainTable = true), fullRefresh = true)
+      checkTables(Row(1, "mon"), Row(2, "tue"), Row(3, "tue"))
+
+      // A second full refresh in a row, after the query of the tables changed.
+      def changedQuery: DataFrame = spark.readStream.table("incoming")
+        .where($"day" === "tue").select(($"id" + 10).as("id"), $"day")
+      runPipeline(byDayPipeline(format, changedQuery, plainTable = true), fullRefresh = true)
+      checkTables(Row(12, "tue"), Row(13, "tue"))
+
+      // A run without a full refresh appends to the refreshed tables.
+      sql("INSERT INTO incoming VALUES (4, 'tue')")
+      runPipeline(byDayPipeline(format, changedQuery, plainTable = true))
+      checkTables(Row(12, "tue"), Row(13, "tue"), Row(14, "tue"))
+    }
+  }
+
+  test("SPARK-63327: a partitioned streaming table that is redefined as a materialized view " +
+    "holds only the rows of the materialized view") {
+    createIncomingTable()
+    runPipeline(byDayPipeline("parquet"))
+
+    // The first update finds the files and the log of the streaming writes in the table
+    // directory, the second one the partitions that the first one registered in the catalog.
+    updateByDayMaterializedView(Seq((3, "tue"), (4, "wed")).toDF("id", "day"), "day")
+    updateByDayMaterializedView(Seq((5, "wed")).toDF("id", "day"), "day")
+  }
+
+  test("SPARK-63327: an update of a materialized view with two partition columns keeps the " +
+    "directories of the registered partitions and deletes the others") {
+    // The permissions of a directory cannot be set this way on Windows.
+    assume(!Utils.isWindows)
+
+    def update(rows: (Int, String, Int)*): Unit = {
+      updateByDayMaterializedView(rows.toDF("id", "day", "hour"), "day", "hour")
+    }
+
+    update((1, "mon", 1), (2, "tue", 2))
+    checkAnswer(
+      sql(s"SHOW PARTITIONS ${byDay.quotedString}"),
+      Seq(Row("day=mon/hour=1"), Row("day=tue/hour=2")))
+
+    // `TRUNCATE TABLE` keeps the permissions of the directory of a registered partition. A
+    // directory that was deleted before `TRUNCATE TABLE` ran would come back without them.
+    val registered = new File(byDayDirectory, "day=mon/hour=1").toPath
+    val ownerOnly = PosixFilePermissions.fromString("rwx------")
+    Files.setPosixFilePermissions(registered, ownerOnly)
+    // A directory next to it that is not a partition registered in the catalog.
+    val unregistered = new File(byDayDirectory, "day=mon/hour=9")
+    assert(unregistered.mkdir())
+
+    update((3, "mon", 1), (4, "wed", 3))
+    assert(Files.getPosixFilePermissions(registered) == ownerOnly)
+    assert(!unregistered.exists())
+  }
+
+  test("SPARK-63327: a full refresh of a partitioned streaming table whose provider is not a " +
+    "file format keeps the files in the table directory") {
+    createIncomingTable()
+    val pipeline = byDayPipeline(classOf[NonFileFormatProvider].getName)
+    runPipeline(pipeline)
+
+    // A file outside any partition in the table directory, which a full refresh must not delete.
+    val fileOutsidePartitions = new File(byDayDirectory, "provider_log/0")
+    assert(fileOutsidePartitions.getParentFile.mkdirs() && fileOutsidePartitions.createNewFile())
+
+    runPipeline(pipeline, fullRefresh = true)
+    assert(fileOutsidePartitions.exists())
+  }
+
+  test("SPARK-63327: a full refresh of a partitioned streaming table at a user-given location " +
+    "fails with CANNOT_TRUNCATE_EXTERNAL_TABLE and keeps the files of the table") {
+    withTempDir { dir =>
+      createIncomingTable()
+      sql(s"CREATE TABLE ${byDay.quotedString} (id INT, day STRING) USING parquet " +
+        s"PARTITIONED BY (day) LOCATION '${dir.toURI}'")
+      runPipeline(byDayPipeline("parquet"))
+      // The streaming write registered no partition, so no file is in a registered partition.
+      checkAnswer(sql(s"SHOW PARTITIONS ${byDay.quotedString}"), Seq.empty)
+      val filesOfFirstRun = Utils.recursiveList(dir).toSet
+      assert(filesOfFirstRun.contains(new File(dir, s"${FileStreamSink.metadataDir}/0")))
+
+      val error = runPipelineAndGetError(byDayPipeline("parquet"), fullRefresh = true)
+      checkError(
+        exception = error.get.getCause.asInstanceOf[AnalysisException],
+        condition = "CANNOT_TRUNCATE_EXTERNAL_TABLE",
+        parameters = Map("tableName" -> byDay.quotedString))
+      assert(Utils.recursiveList(dir).toSet == filesOfFirstRun)
+      checkAnswer(spark.table(byDay.quotedString), Seq(Row(1, "mon"), Row(2, "tue")))
+    }
+  }
+
+  test("SPARK-63327: a full refresh that cannot delete a file of a partitioned streaming table " +
+    "fails after it deleted the log of the file sink") {
+    // setWritable(...) does not work on Windows. Please refer JDK-6728842.
+    assume(!Utils.isWindows)
+    createIncomingTable()
+    runPipeline(byDayPipeline("parquet"))
+
+    // The files in a directory that is not writable cannot be deleted.
+    // The test is canceled when run as a superuser.
+    val partition = new File(byDayDirectory, "day=tue")
+    assert(partition.setWritable(false))
+    try {
+      assume(!partition.canWrite)
+      val error = runPipelineAndGetError(byDayPipeline("parquet"), fullRefresh = true)
+      val exception = error.get.getCause.asInstanceOf[AnalysisException]
+      checkError(
+        exception = exception,
+        condition = "_LEGACY_ERROR_TEMP_1268",
+        parameters = Map(
+          "tableIdentWithDB" -> byDay.quotedString,
+          "path" -> byDayDirectory.toURI.toString.stripSuffix("/")))
+      assert(exception.getCause.getMessage.contains(partition.getName))
+    } finally {
+      partition.setWritable(true)
+    }
+    assert(partition.list().nonEmpty)
+    assert(!new File(byDayDirectory, FileStreamSink.metadataDir).exists())
   }
 
   test(
@@ -1946,5 +2178,28 @@ class RecordingInMemoryTableCatalog extends InMemoryTableCatalog {
   override def alterTable(ident: Identifier, changes: TableChange*): V2Table = {
     recordedAlters += changes.toSeq
     super.alterTable(ident, changes: _*)
+  }
+}
+
+/**
+ * A data source that is not a file format. A streaming write to a table of it drops the rows, and
+ * a read of the table returns no rows.
+ */
+class NonFileFormatProvider extends StreamSinkProvider with SchemaRelationProvider {
+  override def createSink(
+      sqlContext: SQLContext,
+      parameters: Map[String, String],
+      partitionColumns: Seq[String],
+      outputMode: OutputMode): Sink = new Sink {
+    override def addBatch(batchId: Long, data: org.apache.spark.sql.DataFrame): Unit = {}
+  }
+
+  override def createRelation(
+      context: SQLContext,
+      parameters: Map[String, String],
+      tableSchema: StructType): BaseRelation = new BaseRelation with TableScan {
+    override def sqlContext: SQLContext = context
+    override def schema: StructType = tableSchema
+    override def buildScan(): RDD[Row] = context.sparkContext.emptyRDD[Row]
   }
 }

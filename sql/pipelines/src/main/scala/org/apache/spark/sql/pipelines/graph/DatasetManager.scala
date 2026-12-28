@@ -17,15 +17,19 @@
 
 package org.apache.spark.sql.pipelines.graph
 
+import java.io.IOException
+
 import scala.jdk.CollectionConverters._
 import scala.util.control.{NonFatal, NoStackTrace}
+
+import org.apache.hadoop.fs.Path
 
 import org.apache.spark.SparkException
 import org.apache.spark.internal.{Logging, LogKeys}
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.{NoSuchTableException, PersistedView, Resolver}
-import org.apache.spark.sql.catalyst.catalog.ClusterBySpec
+import org.apache.spark.sql.catalyst.catalog.{CatalogTable, CatalogTableType, ClusterBySpec}
 import org.apache.spark.sql.catalyst.util.{FileTypeColumnUsage, TypeUtils}
 import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.connector.catalog.{
@@ -35,11 +39,16 @@ import org.apache.spark.sql.connector.catalog.{
   Table => V2Table,
   TableCatalog,
   TableChange,
-  TableInfo
+  TableInfo,
+  V1Table
 }
 import org.apache.spark.sql.connector.catalog.CatalogV2Util.v2ColumnsToStructType
 import org.apache.spark.sql.connector.expressions.{ClusterByTransform, Expressions, Transform}
-import org.apache.spark.sql.execution.command.CreateViewCommand
+import org.apache.spark.sql.errors.QueryCompilationErrors
+import org.apache.spark.sql.execution.command.{CreateViewCommand, DDLUtils}
+import org.apache.spark.sql.execution.datasources.{DataSource, FileFormat}
+import org.apache.spark.sql.execution.datasources.v2.FileDataSourceV2
+import org.apache.spark.sql.execution.streaming.sinks.FileStreamSink
 import org.apache.spark.sql.pipelines.graph.QueryOrigin.ExceptionHelpers
 import org.apache.spark.sql.pipelines.util.{
   PipelinesCatalogUtils,
@@ -437,8 +446,8 @@ object DatasetManager extends Logging {
     val isTableIncrementallyUpdated = table.isStreamingTable && !isFullRefresh
 
     // Wipe the data if we need to
-    if (existingTableOpt.isDefined && !isTableIncrementallyUpdated) {
-      context.spark.sql(s"TRUNCATE TABLE ${table.identifier.quotedString}")
+    if (!isTableIncrementallyUpdated) {
+      existingTableOpt.foreach(truncateTable(catalog, table.identifier, _, context.spark))
     }
 
     val autoCdcAuxTableSpecOpt = auxiliaryTableSpecOpt.collect {
@@ -704,6 +713,136 @@ object DatasetManager extends Logging {
       identifier: Identifier): Option[V2Table] = {
     try Some(catalog.loadTable(identifier))
     catch { case _: NoSuchTableException => None }
+  }
+
+  /**
+   * Removes all the data of the already-existing `existingTable` at `tableIdentifier` with
+   * `TRUNCATE TABLE`, which keeps the table and its metadata in the catalog.
+   *
+   * `TRUNCATE TABLE` alone does not empty a partitioned table that a streaming query wrote to
+   * through the file sink: it clears only the partitions registered in the catalog, and the file
+   * sink registers none. The data files of the sink and its `_spark_metadata` log of committed
+   * batches would survive, and a read of the table returns only the files in that log. Two cases
+   * would then get a wrong result without an error:
+   *  - the full refresh of a streaming table: its query restarts from an empty checkpoint and
+   *    skips the batches whose ids it finds in the log as already committed, so the table keeps
+   *    its old rows and loses the rows of those batches;
+   *  - the update of a materialized view that replaced a streaming table of the same name and
+   *    partition columns: its rows are written and their partitions registered, but they are not
+   *    in the log, so the view keeps the rows of the streaming table.
+   *
+   * Therefore, for a managed table of the session catalog that has partition columns and whose
+   * provider is a file format, everything in the table directory outside the registered
+   * partitions is deleted before `TRUNCATE TABLE` runs. Like `TRUNCATE TABLE` on a table without
+   * partition columns, this also deletes the files of another table whose location is this
+   * directory or lies under it. A run that fails while it clears a table leaves the table partly
+   * cleared and must be followed by a full refresh, which clears the rest.
+   *
+   * Every other table is left to `TRUNCATE TABLE` alone:
+   *  - an external table, which `TRUNCATE TABLE` rejects, so none of its files may be deleted;
+   *  - a table whose provider is not a file format, as the directory of such a table may hold
+   *    files that are not the output of a write;
+   *  - a table that the session catalog loads as a DSv2 table instead of a [[V1Table]]. No
+   *    built-in file format is loaded that way, whatever the value of
+   *    `spark.sql.sources.useV1SourceList` is, as tables do not use the DSv2 file sources yet
+   *    (SPARK-28396).
+   */
+  private def truncateTable(
+      catalog: TableCatalog,
+      tableIdentifier: TableIdentifier,
+      existingTable: V2Table,
+      spark: SparkSession): Unit = {
+    existingTable match {
+      case V1Table(catalogTable) if CatalogV2Util.isSessionCatalog(catalog) &&
+          catalogTable.tableType == CatalogTableType.MANAGED &&
+          catalogTable.partitionColumnNames.nonEmpty &&
+          catalogTable.storage.locationUri.isDefined &&
+          isFileFormatTable(catalogTable, spark) =>
+        deleteFilesOutsideCatalogPartitions(catalogTable, spark)
+      case _ =>
+    }
+    spark.sql(s"TRUNCATE TABLE ${tableIdentifier.quotedString}")
+  }
+
+  /**
+   * Whether the provider of `table` is a file format, which excludes Hive SerDe tables. A
+   * provider that cannot be found does not count as one.
+   */
+  private def isFileFormatTable(table: CatalogTable, spark: SparkSession): Boolean = {
+    DDLUtils.isDatasourceTable(table) && {
+      try {
+        val providerClass = DataSource.lookupDataSource(table.provider.get, spark.sessionState.conf)
+        classOf[FileFormat].isAssignableFrom(providerClass) ||
+          classOf[FileDataSourceV2].isAssignableFrom(providerClass)
+      } catch {
+        case NonFatal(e) =>
+          logWarning(
+            log"Failed to find data source ${MDC(LogKeys.DATA_SOURCE, table.provider.get)} of " +
+            log"table ${MDC(LogKeys.TABLE_NAME, table.identifier)}. The table is cleared with " +
+            log"TRUNCATE TABLE alone.", e)
+          false
+      }
+    }
+  }
+
+  /**
+   * Does the deletion that `truncateTable` describes for `table`. The log of the file sink goes
+   * first: if a later deletion fails, no log is left that would make a restarted streaming query
+   * skip batches.
+   */
+  private def deleteFilesOutsideCatalogPartitions(
+      table: CatalogTable,
+      spark: SparkSession): Unit = {
+    val tablePath = new Path(table.location)
+    // Any failure, also of the lookup of the file system or of the listing of the partitions, is
+    // reported with the error of `TRUNCATE TABLE` for a location that it cannot clear.
+    val numDeleted = try {
+      val fs = tablePath.getFileSystem(spark.sessionState.newHadoopConf())
+      // A registered partition whose location does not compare equal to its path in a listing of
+      // the file system, for example because the authority is written differently, is deleted
+      // like any other directory. `TRUNCATE TABLE` then creates it again, without its permissions.
+      val partitionPaths = spark.sessionState.catalog.listPartitions(table.identifier)
+        .flatMap(_.storage.locationUri)
+        .map(new Path(_).makeQualified(fs.getUri, fs.getWorkingDirectory))
+        .toSet
+      // The directories above the registered partitions, which must be searched rather than
+      // deleted.
+      val partitionParents = partitionPaths.flatMap { partitionPath =>
+        Iterator.iterate(partitionPath.getParent)(_.getParent).takeWhile(_ != null)
+      }
+
+      def deleteIn(directory: Path): Int = {
+        val (sinkLog, others) =
+          fs.listStatus(directory).partition(_.getPath.getName == FileStreamSink.metadataDir)
+        (sinkLog ++ others).map { status =>
+          val path = status.getPath
+          if (partitionPaths.contains(path)) {
+            0
+          } else if (status.isDirectory && partitionParents.contains(path)) {
+            deleteIn(path)
+          } else {
+            // Some file systems report a failed deletion with `false` instead of an exception.
+            if (!fs.delete(path, true) && fs.exists(path)) {
+              throw new IOException(s"$path could not be deleted.")
+            }
+            1
+          }
+        }.sum
+      }
+
+      if (fs.exists(tablePath)) deleteIn(tablePath) else 0
+    } catch {
+      case NonFatal(e) =>
+        throw QueryCompilationErrors.failToTruncateTableWhenRemovingDataError(
+          table.identifier.quotedString, tablePath, e)
+    }
+    if (numDeleted > 0) {
+      logInfo(
+        log"Deleted ${MDC(LogKeys.NUM_PATHS, numDeleted)} files and directories in " +
+        log"${MDC(LogKeys.PATH, tablePath)} that are not in a partition registered in the " +
+        log"catalog, to remove all data of table ${MDC(LogKeys.TABLE_NAME, table.identifier)}."
+      )
+    }
   }
 
   /**
